@@ -29,31 +29,26 @@ if v.flags~=nil then return selected[tostring(v.address)..":"..tostring(v.flags)
 local function GetDetailedValues(items)
 local detailed={}
 local batchSize=999
+local typeCount=#Config.listTypes
+if typeCount==0 then return nil,"没有可读取的数据类型"end
 for first=1,#items,batchSize do
 local last=math.min(first+batchSize-1,#items)
 local request={}
 for i=first,last do
 for _,t in ipairs(Config.listTypes)do
 request[#request+1]={address=items[i].address,flags=t[1]}end end
-local values=gg.getValues(request)
-if type(values)~="table"then return nil,tostring(values)end
-for i=first,last do
+local ok,values=pcall(gg.getValues,request)--批量读取
+if not ok then return nil,"读取调用失败:\n"..tostring(values)end
+if type(values)~="table"then return nil,"读取结果不是有效列表"end
+if #values~=#request then return nil,"读取数量不匹配\n预期:"..#request.."\n实际:"..#values end
+for i=first,last do--处理读取结果
 local line={}
-local base=(i-first)*#Config.listTypes
+local base=(i-first)*typeCount
 for j,t in ipairs(Config.listTypes)do
 local v=values[base+j]
-line[#line+1]=FormatListValue(v and v.value)..t[2]end
+if type(v)~="table"or v.value==nil then return nil,"读取数据无效\n地址:"..string.format("%X",items[i].address).."\n类型:"..t[2]end
+line[#line+1]=FormatListValue(v.value)..t[2]end
 detailed[i]=table.concat(line,"; ")end end return detailed end
-local function GetUniqueFilePath(path)--生成不重名的文件路径,不自动添加扩展名
-local check=io.open(path,"rb")
-if not check then return path end
-check:close()
-local i=1
-while true do
-local newPath=path.."("..i..")"
-local f=io.open(newPath,"rb")
-if not f then return newPath end
-f:close()i=i+1 end end
 ----------------------------------------------------------------------------------------------------------------
 local SyncTypeInfo={
 h={code="h",kind="hex",flags=gg.TYPE_QWORD},
@@ -76,8 +71,7 @@ local seen={}
 local function AddType(code)
 local info=SyncTypeInfo[code]
 if not info then return false end
-if not seen[code]then seen[code]=true result[#result+1]=info end
-return true end
+if not seen[code]then seen[code]=true result[#result+1]=info end return true end
 for part in(tostring(text or"")..","):gmatch("(.-),")do
 part=part:match("^%s*(.-)%s*$")
 if part~=""and not AddType(part)then return nil,"未知的数据格式:"..part end end
@@ -618,21 +612,14 @@ if Config.DataType.W then types[#types+1]={gg.TYPE_WORD,"W"}end
 if Config.DataType.B then types[#types+1]={gg.TYPE_BYTE,"B"}end
 if Config.DataType.Q then types[#types+1]={gg.TYPE_QWORD,"Q"}end
 if Config.DataType.X then types[#types+1]={gg.TYPE_XOR,"X"}end
+local typeCount=#types
 local address=Selected.address
 local distance=Config.distance
-local request={}
-local offsetList={}
 local step=Config.step
 local maxOffset=math.floor(distance/step)*step
-for offset=-maxOffset,maxOffset,step do
-local base=#request
-for _,v in ipairs(types)do
-request[#request+1]={address=address+offset,flags=v[1]}end
-offsetList[#offsetList+1]={offset=offset,base=base}end
-local result=gg.getValues(request)
-if type(result)~="table"then gg.alert("读取失败")return end
-local ranges=gg.getValuesRange(result)
-if type(ranges)~="table"then ranges={}end
+local maxBatchRequests=100000--根据数据类型数量计算每批最多读取10000个地址
+local maxBatchOffsets=math.max(1,math.floor(maxBatchRequests/typeCount))
+local nextOffset=-maxOffset
 local function FormatValue(v)
 local s=tostring(v)
 s=s:gsub("^nan$","NaN")
@@ -644,30 +631,49 @@ local a,b,c=s:match("^([%-]?)(%d+)(%.%d+)$")
 if a then b=b:reverse():gsub("(%d%d%d)","%1,"):reverse():gsub("^,","")s=a..b..c else
 local x,y=s:match("^([%-]?)(%d+)$")
 if x then y=y:reverse():gsub("(%d%d%d)","%1,"):reverse():gsub("^,","")s=x..y end end return s end
-local file=Config.path..Config.name
+local file=Config.path..Config.name--生成不重名文件
 local i=1
 while true do
 local check=io.open(file,"rb")
 if check then check:close()file=Config.path..Config.name.."("..i..")"i=i+1 else break end end
-Config.file=file
 local f=io.open(file,"w")
 if not f then gg.alert("创建文件失败:\n"..file)return end
 local count=0
-for _,o in ipairs(offsetList)do
-local line={}
-local pos=o.base
-for i,v in ipairs(types)do
-local r=result[pos+i]
-if r and r.address==address+o.offset then line[#line+1]=FormatValue(r.value)..v[2]end end
-if #line>0 then
-local offset
-if Config.format==1 then offset=string.format("%.0f",o.offset)else
-if o.offset<0 then offset="-0x"..string.format("%X",-o.offset)else offset="0x"..string.format("%X",o.offset)end end
-local range=ranges[pos+1]
-if type(range)~="string"or range==""then range="Unknown"end
-f:write(string.format("%X",address+o.offset),"    ",table.concat(line,"  ;  "),"    ",range,"[",offset,"]\n")
-count=count+1 end end
+while nextOffset<=maxOffset do--分批扫描,每批最多999条读取请求
+local batchOffsets={}
+local request={}
+while #batchOffsets<maxBatchOffsets and nextOffset<=maxOffset do--构建当前批次
+batchOffsets[#batchOffsets+1]=nextOffset
+for _,v in ipairs(types)do
+request[#request+1]={address=address+nextOffset,flags=v[1]}end
+nextOffset=nextOffset+step end
+local readOK,result=pcall(gg.getValues,request)--读取当前批次
+if not readOK or type(result)~="table"or #result~=#request then
+local reason
+if not readOK then reason=tostring(result)else
+local actual=type(result)=="table"and #result or 0 reason="返回数量不匹配，预期"..#request.."条，实际"..actual.."条"end
 f:close()
+pcall(os.remove,file)
+gg.alert("读取失败:\n"..reason)return end
+local rangeOK,ranges=pcall(gg.getValuesRange,result)--获取当前批次的内存范围
+if not rangeOK or type(ranges)~="table"then ranges={}end
+for index,offset in ipairs(batchOffsets)do--立即处理当前批次并写入文件
+local line={}
+local base=(index-1)*typeCount
+for j,v in ipairs(types)do
+local r=result[base+j]
+if r and r.address==address+offset then line[#line+1]=FormatValue(r.value)..v[2]end end
+if #line>0 then
+local offsetText
+if Config.format==1 then offsetText=string.format("%.0f",offset)else
+if offset<0 then offsetText="-0x"..string.format("%X",-offset)else
+offsetText="0x"..string.format("%X",offset)end end
+local range=ranges[base+1]
+if type(range)~="string"or range==""then range="Unknown"end
+f:write(string.format("%X",address+offset),"    ",table.concat(line,"  ;  "),"    ",range,"[",offsetText,"]\n")
+count=count+1 end end end
+f:close()
+Config.file=file
 gg.alert("生成:"..count.."行\n文件:"..Config.file)end
     function HS13()
 local a=gg.prompt(
@@ -1078,7 +1084,7 @@ local ok,err=pcall(gg.copyText,message,false)end
 end gg.alert(message)end
     function HS19()
 local a=gg.prompt(
-{"基址链(如:libglr1cs.so|3868456|21556)","替换搜索列表","替换搜索列表的数据类型"},
+{"基址链(如:libunity.so:bss|115328|252)","替换搜索列表","替换搜索列表的数据类型"},
 {BaseAddress.search,BaseAddress.switch,BaseAddress.type},
 {"","checkbox",""})
 if not a then return end
@@ -1189,7 +1195,7 @@ BaseConfig.restoreResults=a[7]==true
 BaseConfig.writeDepth=a[8]==true
 BaseConfig.showTime=a[9]==true end
     function HS9()
-gg.alert(gg.makeRequest("https://raw.githubusercontent.com/Lua39683512/GG-Reverse-Toolkit/main/Changelog.md").content,"v1.3.2")end
+gg.alert(gg.makeRequest("https://raw.githubusercontent.com/Lua39683512/GG-Reverse-Toolkit/main/Changelog.md").content,"v1.3.3")end
 --==============================================================
 while true do--循环
 if gg.isClickedUiButton()then Main0()end gg.sleep(100)end--检测res/drawable/ic_ui_button_24dp.png是否被点击,若被点击则打开Main0(),每次检测间隔100ms
