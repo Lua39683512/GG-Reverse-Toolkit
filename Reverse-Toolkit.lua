@@ -5,7 +5,7 @@ local TypeNames={[gg.TYPE_DWORD]="D",[gg.TYPE_FLOAT]="F",[gg.TYPE_DOUBLE]="E",[g
 local function TypeName(f)return TypeNames[f]or"?"end
 local Config={listTypes={{gg.TYPE_DWORD,"D"},{gg.TYPE_FLOAT,"F"},{gg.TYPE_DOUBLE,"E"},{gg.TYPE_WORD,"W"},{gg.TYPE_BYTE,"B"},{gg.TYPE_QWORD,"Q"},{gg.TYPE_XOR,"X"}},
 DataType={D=true,F=true,E=true,Q=true,W=true,B=true,X=true},
-format=1,distance=5000,path="/sdcard/",name="特征",file="/sdcard/特征",step=4,noComma=true}--保存HS2的输入
+format=1,distance=5000,path="/sdcard/",name="特征",file="/sdcard/特征",step=4,noComma=true,blacklist=""}--保存HS2的输入
 local CompareConfig={file1="/sdcard",file2="/sdcard",name="对比结果",path="/sdcard",ignore="",onlySameTypes=true}--保存HS1和BS6的输入
 local ListConfig={showState=false,showValues=false,maxCount=100,syncTypes="h,r,S,J,A,T,A8,D,F,E,W,B,Q,X"}--保存HS10的输入
 local FilterConfig={searchValue="",conditions="",replace=true,floatThreshold=0.001,useF=true,useE=true}--保存HS13的输入
@@ -25,6 +25,23 @@ if v.address~=nil then
 if v.flags~=nil then selected[tostring(v.address)..":"..tostring(v.flags)]=true else selected[tostring(v.address)]=true end end end return selected end
 local function IsListSelected(selected,v)
 if v.flags~=nil then return selected[tostring(v.address)..":"..tostring(v.flags)]==true end return selected[tostring(v.address)]==true end
+----------------------------------------------------------------------------------------------------------------
+local function ParseFeatureBlacklist(text)--解析特征扫描黑名单
+local result={A={},D={},F={},E={},W={},B={},Q={},X={}}
+local validTypes={A=true,D=true,F=true,E=true,W=true,B=true,Q=true,X=true}
+for part in(tostring(text or"")..";"):gmatch("(.-);")do
+part=part:match("^%s*(.-)%s*$")
+if part~=""then
+local typ=part:sub(-1):upper()
+local value=part:sub(1,-2):match("^%s*(.-)%s*$"):gsub(",","")
+local number=tonumber(value)
+if not validTypes[typ]or value==""or number==nil then return nil,"无效的黑名单项目:"..part end
+result[typ][number]=true end end
+return result end
+local function IsFeatureBlacklisted(value,typ,blacklist)--判断数值是否命中黑名单
+local number=tonumber(value)
+if number==nil then return false end
+return blacklist.A[number]==true or blacklist[typ][number]==true end
 ----------------------------------------------------------------------------------------------------------------
 local function GetDetailedValues(items)
 local detailed={}
@@ -662,7 +679,8 @@ local line={}
 local base=(index-1)*typeCount
 for j,v in ipairs(types)do
 local r=result[base+j]
-if r and r.address==address+offset then line[#line+1]=FormatValue(r.value)..v[2]end end
+if r and r.address==address+offset then
+if not IsFeatureBlacklisted(r.value,v[2],blacklist)then line[#line+1]=FormatValue(r.value)..v[2]end end end
 if #line>0 then
 local offsetText
 if Config.format==1 then offsetText=string.format("%.0f",offset)else
@@ -766,9 +784,9 @@ local typeText={}
 for typ in typeOrder[1]:gmatch("[^,]+")do
 if Config.DataType[typ]then typeText[#typeText+1]=typ end end
 local a=gg.prompt(
-{"数据类型","偏移量进制","特征距离≤","特征文件保存位置","特征文件名称","地址距离","数值不添加千位分隔符"},
-{table.concat(typeText,","),Config.format==1 and 10 or 16,Config.distance,Config.path,Config.name,Config.step,Config.noComma},
-{"","","","path","text","","checkbox"})
+{"数据类型","偏移量进制","特征距离≤","特征文件保存位置","特征文件名称","地址距离","数值不添加千位分隔符","黑名单(数值+类型,例如:0A;-1D;0.5F;100Q)"},
+{table.concat(typeText,","),Config.format==1 and 10 or 16,Config.distance,Config.path,Config.name,Config.step,Config.noComma,Config.blacklist},
+{"","","","path","text","","checkbox",""})
 if not a then return end
 local selectedTypes={}
 for part in (tostring(a[1]or"")..","):gmatch("(.-),")do
@@ -783,6 +801,8 @@ local step=tonumber(a[6])
 if not step or step<1 or step%1~=0 then gg.alert("地址距离必须是大于0的整数")HS2()return end
 if not a[4]or a[4]==""then gg.alert("保存位置不可为空")HS2()return end
 if not a[5]or a[5]==""then gg.alert("文件名不可为空")HS2()return end
+local blacklist,blacklistErr=ParseFeatureBlacklist(a[8])
+if not blacklist then gg.alert("黑名单格式错误:\n"..tostring(blacklistErr))HS2()return end
 if a[4]:sub(-1)~="/"then a[4]=a[4].."/"end
 for typ in typeOrder[1]:gmatch("[^,]+")do
 Config.DataType[typ]=selectedTypes[typ]==true end
@@ -792,7 +812,8 @@ Config.path=a[4]
 Config.name=a[5]
 Config.file=a[4]..a[5]
 Config.step=step
-Config.noComma=a[7]end
+Config.noComma=a[7]
+Config.blacklist=a[8]or""end
     function Main4()
 SM("",{
 {"扫描",HS14},
@@ -1195,7 +1216,7 @@ BaseConfig.restoreResults=a[7]==true
 BaseConfig.writeDepth=a[8]==true
 BaseConfig.showTime=a[9]==true end
     function HS9()
-gg.alert(gg.makeRequest("https://raw.githubusercontent.com/Lua39683512/GG-Reverse-Toolkit/main/Changelog.md").content,"v1.3.3")end
+gg.alert(gg.makeRequest("https://raw.githubusercontent.com/Lua39683512/GG-Reverse-Toolkit/main/Changelog.md").content,"v1.3.4")end
 --==============================================================
 while true do--循环
 if gg.isClickedUiButton()then Main0()end gg.sleep(100)end--检测res/drawable/ic_ui_button_24dp.png是否被点击,若被点击则打开Main0(),每次检测间隔100ms
